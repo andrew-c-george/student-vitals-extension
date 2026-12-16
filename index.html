@@ -145,13 +145,18 @@
       <button data-area="HSM">HSM</button>
       <button data-area="MSM">MSM</button>
     </span>
+    <span class="flabel" style="margin-left:4px">SHOW</span>
+    <span class="seg" id="unitSeg">
+      <button data-unit="pct" class="on">%</button>
+      <button data-unit="num">Numbers</button>
+    </span>
     <span class="legend"><span>Bar color vs church average:</span>
       <span><span class="k" style="background:var(--ahead)"></span>Ahead</span>
       <span><span class="k" style="background:var(--behind)"></span>Behind</span></span>
   </div>
   <div id="student"></div>
   <div id="leader" style="display:none"></div>
-  <div class="foot-note" id="footnote">Summer (Jun–Jul) is excluded on attendance and ratio because student groups are on break. Students serving is tracked per school year, so it responds to campus, area and which school year(s) the date range covers, not to a shorter window. Leader retention is cohort-based, so the date range does not change it.</div>
+  <div class="foot-note" id="footnote">Summer (Jun–Jul) is excluded on attendance and ratio because student groups are on break. SHOW switches attendance, students serving and AIM3 between percentages and head counts. Students serving counts distinct students who served at any point in the school year, measured against average weekly attendance for the same year — so it responds to campus, area and which school year(s) the date range covers, not to a shorter window. Leader retention is cohort-based and is scored on the last complete trimester, so the date range does not change it.</div>
 </div>
 
 <script>
@@ -172,7 +177,7 @@ const NC=FULL.length;
 const AHEAD="#1baf7a",BEHIND="#eb6834";
 const GOAL={attendance:8,serving:50,ratio:5};   // director-stated goals; others compare vs church avg
 const ROCK_BASE="https://rock.secc.org";   // links student names to their Rock profile: ROCK_BASE/person/<PersonId>
-const VERSION="2026-11-03c";               // shown in DATA CHECK so we can confirm the live file
+const VERSION="2026-12-16a";               // shown in DATA CHECK so we can confirm the live file
 const PROD=true;                           // true hides the DATA CHECK panel for the production build
 
 /* ---------- tiny helpers ---------- */
@@ -199,6 +204,7 @@ const WEEKS=[];           // {i,date,label,month,schoolYear,summer}
 })();
 const LASTSY=WEEKS[WEEKS.length-1].schoolYear;
 const INSESS=WEEKS.filter(w=>!w.summer);                   // in-session weeks
+const WEEK_BY_I={};WEEKS.forEach(w=>WEEK_BY_I[w.i]=w);     // week index -> week record
 
 /* ---------- trimester model (for leader retention) ---------- */
 const TRIS=[];            // last 7 trimesters {idx,label,short}
@@ -297,7 +303,10 @@ function genSample(){
         if(alive && R()<ret) active.add(t); else alive=false;
       }
       const age=17+Math.floor(R()*20);
-      RAW.leaders.push({ci,cohort,active,age});
+      // ~22% of sample leaders lead a 12th-grade group that ages out partway through
+      const last=Math.max(...active);
+      const gradTri=R()<0.22?cohort+Math.floor(R()*Math.max(1,last-cohort+1)):null;
+      RAW.leaders.push({ci,cohort,active,age,gradTri});
     }
   }
 }
@@ -305,7 +314,7 @@ function genSample(){
 /* ============================================================
    FILTER STATE + compute
    ============================================================ */
-const state={campuses:new Set(FULL.map((_,i)=>i)),area:"both",preset:"52",from:INSESS[0].i,to:INSESS[INSESS.length-1].i,step:2,retMode:"tri",page:"student"};
+const state={campuses:new Set(FULL.map((_,i)=>i)),area:"both",preset:"52",from:INSESS[0].i,to:INSESS[INSESS.length-1].i,step:2,retMode:"tri",page:"student",units:"pct"};
 
 function activeWeekIdx(){                       // in-session week indices within [from,to]
   return INSESS.filter(w=>w.i>=state.from&&w.i<=state.to).map(w=>w.i);
@@ -359,28 +368,82 @@ function mAttendance(){
     o.sc+=r.sc;                                   // sum HSM+MSM check-ins
     o.ta=r.ta;                                    // campus total: set once (same on both area rows)
   });
-  const per={}, ann={}; let N=0,D=0;
+  const per={}, ann={}, cnt={}; let N=0,D=0;
+  const chW={};                                  // w -> check-ins summed across selected campuses
   selCampuses().forEach(ci=>{
-    let n=0,d=0; const wk=cw[ci]||{};
-    for(const w in wk){ if(wk[w].ta>0){ n+=wk[w].sc; d+=wk[w].ta; } }  // only weeks with a denominator
+    let n=0,d=0; const wk=cw[ci]||{}; const scs=[];
+    for(const w in wk){ if(wk[w].ta>0){ n+=wk[w].sc; d+=wk[w].ta;   // only weeks with a denominator
+      scs.push(wk[w].sc); chW[w]=(chW[w]||0)+wk[w].sc; } }
     per[ci]=d?n/d*100:null; ann[ci]=numc(n)+" / "+numc(d); N+=n; D+=d;
+    cnt[ci]=scs.length?mean(scs):null;            // AWA: average weekly student check-ins
   });
-  return {per,church:D?N/D*100:0, ann};
+  const chv=Object.values(chW);
+  return {per,church:D?N/D*100:0, ann, cnt, cntChurch:chv.length?mean(chv):0};
 }
 function selSchoolYears(){return new Set(WEEKS.filter(w=>w.i>=state.from&&w.i<=state.to).map(w=>w.schoolYear));}
+// Serving: numerator is distinct students who served at any point in the school
+// year (ServingStudents). Denominator is AVERAGE WEEKLY attendance for the same
+// campus x area x school year, taken from the weekly feed -- NOT the full-year
+// distinct roster in ServingFeed.AttendingStudents, which runs ~3x larger and
+// made the 50% goal unreachable. Summer weeks are excluded, as elsewhere.
 function mServing(){
   const sy=selSchoolYears();
   const rows=RAW.serving.filter(r=>state.campuses.has(r.ci)&&areaMatch(r.area)&&sy.has(r.sy));
+  const wk={};                                   // ci|area|schoolYear -> {week -> students}
+  RAW.weekly.forEach(r=>{
+    const W=WEEK_BY_I[r.w]; if(!W||W.summer)return;
+    const k=r.ci+"|"+r.area+"|"+W.schoolYear;
+    const o=wk[k]||(wk[k]={}); o[r.w]=(o[r.w]||0)+r.students;
+  });
+  const avgAtt=(ci,area,syy)=>{const o=wk[ci+"|"+area+"|"+syy];if(!o)return 0;
+    const v=Object.values(o);return v.length?mean(v):0;};
   const byC={};let N=0,D=0;
-  rows.forEach(r=>{const o=byC[r.ci]||(byC[r.ci]={n:0,d:0});o.n+=r.serv;o.d+=r.att;N+=r.serv;D+=r.att;});
-  const per={},ann={};selCampuses().forEach(ci=>{const o=byC[ci];per[ci]=o&&o.d?o.n/o.d*100:null;ann[ci]=o?numc(o.n)+" / "+numc(o.d):"0 / 0";});
-  return {per,church:D?N/D*100:0,ann};
+  rows.forEach(r=>{const d=avgAtt(r.ci,r.area,r.sy);
+    const o=byC[r.ci]||(byC[r.ci]={n:0,d:0});o.n+=r.serv;o.d+=d;N+=r.serv;D+=d;});
+  const per={},ann={},cnt={};
+  selCampuses().forEach(ci=>{const o=byC[ci];
+    per[ci]=o&&o.d?o.n/o.d*100:null;
+    cnt[ci]=o?o.n:null;
+    ann[ci]=o?numc(o.n)+" / "+numc(Math.round(o.d)):"0 / 0";});
+  return {per,church:D?N/D*100:0,ann,cnt,cntChurch:N};
 }
 const mRatio     =()=>{const rows=weeklyRows();const byC={};let S=0,L=0;
   rows.forEach(r=>{const o=byC[r.ci]||(byC[r.ci]={s:0,l:0});o.s+=r.students;o.l+=r.leaders;S+=r.students;L+=r.leaders;});
   const per={};selCampuses().forEach(ci=>{const o=byC[ci];per[ci]=o&&o.l?o.s/o.l:null;});
   return {per,church:L?S/L:0};};
-const mAim3      =()=>{const p=weeklyAvg("l1829","ltot");return {per:scale100(p.per),church:p.church*100};};
+function mAim3(){
+  const p=weeklyAvg("l1829","ltot");
+  const rows=weeklyRows();
+  const byCW={},byCT={},chW={};                  // 18-29 and total leaders, per campus per week
+  rows.forEach(r=>{
+    (byCW[r.ci]=byCW[r.ci]||{})[r.w]=((byCW[r.ci]||{})[r.w]||0)+r.l1829;
+    (byCT[r.ci]=byCT[r.ci]||{})[r.w]=((byCT[r.ci]||{})[r.w]||0)+r.ltot;
+    chW[r.w]=(chW[r.w]||0)+r.l1829;
+  });
+  const cnt={},ann={};
+  selCampuses().forEach(ci=>{
+    const a=byCW[ci]?Object.values(byCW[ci]):[], t=byCT[ci]?Object.values(byCT[ci]):[];
+    cnt[ci]=a.length?mean(a):null;
+    ann[ci]=a.length?Math.round(mean(a))+" / "+Math.round(mean(t)):"0 / 0";
+  });
+  const chv=Object.values(chW);
+  return {per:scale100(p.per),church:p.church*100,cnt,cntChurch:chv.length?mean(chv):0,ann};
+}
+/* ---------- %/# switch ---------- */
+const useNum=m=>state.units==="num"&&m&&m.cnt;
+// rankedBars() argument set for the current units setting. In numbers mode the
+// goal line is meaningless (goals are stated in %), so the church average is
+// used as the reference instead.
+function unitBars(m,pctFmt,numFmt,goalPct,goalLabel){
+  if(useNum(m)){const c=m.cntChurch||0;return [m.cnt,true,c,c,"avg "+numFmt(c),numFmt,null];}
+  return [m.per,true,m.church,goalPct,goalLabel,pctFmt,m.ann||null];
+}
+// scorecard tile value + delta for the current units setting
+function unitTile(m,prior,pctFmt,numFmt){
+  const n=useNum(m), cur=n?(m.cntChurch||0):m.church;
+  const pv=prior?(n?(prior.cntChurch||0):prior.church):null;
+  return {txt:n?numFmt(cur):pctFmt(cur),delta:pv==null?null:cur-pv,up:pv==null?true:cur>=pv};
+}
 function scale100(obj){const o={};for(const k in obj)o[k]=obj[k]==null?null:obj[k]*100;return o;}
 
 // baptism % NOT connected (person/event level)
@@ -406,26 +469,54 @@ function detailRows(funnelRows,step){
     .sort((a,b)=>b.lastDate-a.lastDate)
     .map(p=>[p.name,SHORT[p.ci],String(p.grade),fmtDate(p.lastDate),String(p.days),p.pid||""]);
 }
+// trimester index = yy*3 + tt, tt 1..3  (T1 Jan-Apr, T2 May-Aug, T3 Sep-Dec)
+function triEndDate(idx){
+  const yy=Math.floor((idx-1)/3), tt=idx-3*yy;
+  return tt===1?new Date(yy,4,1):tt===2?new Date(yy,8,1):new Date(yy+1,0,1);
+}
+function triIsComplete(idx){return new Date()>=triEndDate(idx);}
+
 // leader retention
 function mRetention(){
   const L=RAW.leaders.filter(l=>state.campuses.has(l.ci));
-  const lastTri=TRIS[TRIS.length-1].idx;
+  // A trimester that is still running has incomplete check-in data, so every
+  // leader who simply has not come YET counts as lost -- which dragged the
+  // headline number down. Score on the last COMPLETE trimester instead.
+  const lastRec=TRIS[TRIS.length-1];
+  const complete=TRIS.filter(t=>triIsComplete(t.idx));
+  const scoreTri=complete.length?complete[complete.length-1]:lastRec;
+  const lastTri=scoreTri.idx;
+  const inProgress=lastRec.idx!==lastTri?lastRec.short:null;
+  // GRADUATING GROUPS. A leader whose group ages out has not churned -- the group
+  // ended under them. l.gradTri is the first trimester in which they led a
+  // graduating group (HSM 12th grade only; an MSM 8th-grade leader is expected to
+  // move up with the group or take a new 6th-grade group, so they are NOT exempt).
+  // From the trimester AFTER that, the leader leaves the denominator entirely.
+  // Needs IsGraduatingGroup on SM_LeaderFeed; without it gradTri is null and
+  // every number below behaves exactly as it did before.
+  const elig=(l,t)=>l.gradTri==null||t<=l.gradTri;
+  const gradKnown=L.some(l=>l.gradTri!=null);
+  let gradExcluded=0;
   // triangle: cohort x later trimester
   const cohorts=TRIS.slice();
   const M=cohorts.map(c=>{
     const members=L.filter(l=>l.cohort===c.idx);
     const row=TRIS.map(t=>{
       if(t.idx<c.idx||!members.length) return null;
-      const still=members.filter(l=>l.active.has(t.idx)).length;
-      return Math.round(still/members.length*100);
+      const pool=members.filter(l=>elig(l,t.idx));
+      if(!pool.length) return null;
+      const still=pool.filter(l=>l.active.has(t.idx)).length;
+      return Math.round(still/pool.length*100);
     });
     return {label:c.label,short:c.short,count:members.length,row};
   });
   // retained one year on, by campus (3 trimesters back cohort still active now)
-  const backTri=TRIS[Math.max(0,TRIS.length-4)].idx;
+  const backTri=lastTri-3;                       // ~a year before the scored trimester
   const per={};
   selCampuses().forEach(ci=>{
-    const grp=L.filter(l=>l.ci===ci&&l.cohort<=backTri);
+    const all=L.filter(l=>l.ci===ci&&l.cohort<=backTri);
+    const grp=all.filter(l=>elig(l,lastTri));
+    gradExcluded+=all.length-grp.length;
     const still=grp.filter(l=>l.active.has(lastTri)).length;
     per[ci]=grp.length?still/grp.length*100:null;
   });
@@ -435,14 +526,16 @@ function mRetention(){
   const series=curveCohorts.map(c=>{
     const members=L.filter(l=>l.cohort===c.idx);
     const v=[]; for(let k=0;k<5;k++){const t=c.idx+k;if(t>lastTri)break;
-      v.push(members.length?Math.round(members.filter(l=>l.active.has(t)).length/members.length*100):0);}
+      const pool=members.filter(l=>elig(l,t));
+      v.push(pool.length?Math.round(pool.filter(l=>l.active.has(t)).length/pool.length*100):0);}
     return {nm:c.short,v};
   }).filter(s=>s.v.length>=2);
   // current-trimester church retention (prev cohort still active latest)
-  const prev=TRIS[TRIS.length-2].idx;
-  const prevMembers=L.filter(l=>l.cohort<=prev);
+  const prev=lastTri-1;
+  const prevMembers=L.filter(l=>l.cohort<=prev&&elig(l,lastTri));
   const churchRet=prevMembers.length?prevMembers.filter(l=>l.active.has(lastTri)).length/prevMembers.length*100:0;
-  return {M,per,church:churchRet,series,retMean:retVals.length?mean(retVals):0};
+  return {M,per,church:churchRet,series,retMean:retVals.length?mean(retVals):0,scoreLabel:scoreTri.short,inProgress,
+          gradKnown,gradExcluded};
 }
 
 /* ---------- prior-window deltas (for scorecard tiles) ---------- */
@@ -584,7 +677,7 @@ function attendanceTrend(){
     .forEach(r=>{const o=byW[r.w]||(byW[r.w]={n:0,d:0});o.n+=r.sc;
       const key=r.ci+"|"+r.w; if(!taSeen[key]){taSeen[key]=1;o.d+=r.ta;}});
   const kept=win.filter(w=>byW[w]&&byW[w].d>0);            // drop weeks with no campus-total denominator
-  const pts=kept.map(w=>byW[w].n/byW[w].d*100);
+  const pts=kept.map(w=>state.units==="num"?byW[w].n:byW[w].n/byW[w].d*100);
   // thin x labels to ~ monthly
   const labels=kept.map(w=>{const wk=WEEKS.find(x=>x.i===w);return wk.date.getDate()<=7?wk.month:"";});
   return {pts,labels};
@@ -604,9 +697,11 @@ function renderStudent(){
   root.appendChild(el("div","scard-head","THE SCORECARD — church-wide, selected range vs prior period"));
   const cg=el("div","cards");
   cg.appendChild(cardTile("NEW STUDENTS CONNECTED",Math.round(connCur)+"%",connPrior==null?null:connCur-connPrior,connPrior==null?true:connCur>=connPrior,"vs church avg"));
-  cg.appendChild(cardTile("STUDENTS, % OF TOTAL ATTENDANCE",att.church.toFixed(1)+"%",attD.prior?att.church-attD.prior.church:null,attD.prior?att.church>=attD.prior.church:true,"goal 8%"));
+  const attT=unitTile(att,attD.prior,v=>v.toFixed(1)+"%",v=>numc(v));
+  cg.appendChild(cardTile(useNum(att)?"STUDENT CHECK-INS (AVG WEEK)":"STUDENTS, % OF TOTAL ATTENDANCE",attT.txt,attT.delta,attT.up,useNum(att)?"average week":"goal 8%"));
   cg.appendChild(cardTile("BAPTIZED 11-18, NOT IN A GROUP",Math.round(bap.church)+"%",bapD.prior?bap.church-bapD.prior.church:null,bapD.prior?bap.church<=bapD.prior.church:true,"lower is better"));
-  cg.appendChild(cardTile("STUDENTS SERVING",Math.round(serv.church)+"%",servD.prior?serv.church-servD.prior.church:null,servD.prior?serv.church>=servD.prior.church:true,""));
+  const servT=unitTile(serv,servD.prior,v=>Math.round(v)+"%",v=>numc(v));
+  cg.appendChild(cardTile(useNum(serv)?"STUDENTS SERVING (COUNT)":"STUDENTS SERVING",servT.txt,servT.delta,servT.up,useNum(serv)?"distinct, school year":"of average weekly attendance"));
   root.appendChild(cg);
 
   // 1 funnel + detail
@@ -626,12 +721,13 @@ function renderStudent(){
   root.appendChild(section("2","STUDENT ATTENDANCE AS % OF TOTAL ATTENDANCE",
     "Average over the selected range. Student check-ins ÷ total campus attendance."));
   const g2=el("div","grid2");
-  const a1=el("div");a1.innerHTML=`<div class="panel-t">Student avg as % of total attendance, by campus</div><div class="panel-s">Date range sets the window; campus/area filters apply.</div>`;
-  a1.appendChild(rankedBars(att.per,true,att.church,GOAL.attendance,"goal 8%",v=>v.toFixed(1)+"%",att.ann));
+  const a1=el("div");a1.innerHTML=`<div class="panel-t">${useNum(att)?"Student check-ins, average week, by campus":"Student avg as % of total attendance, by campus"}</div><div class="panel-s">Date range sets the window; campus/area filters apply.</div>`;
+  a1.appendChild(rankedBars(...unitBars(att,v=>v.toFixed(1)+"%",v=>numc(v),GOAL.attendance,"goal 8%")));
   g2.appendChild(a1);
   const tr=attendanceTrend();
-  const a2=el("div");a2.innerHTML=`<div class="panel-t">Church-wide trend (weekly)</div><div class="panel-s">Current: ${att.church.toFixed(1)}% of total attendance</div>`+
-    lineChart(tr.labels,[{v:tr.pts}],Math.max(10,GOAL.attendance+2),GOAL.attendance,"goal 8%");
+  const a2=el("div");a2.innerHTML=`<div class="panel-t">Church-wide trend (weekly)</div><div class="panel-s">${useNum(att)?`Current: ${numc(att.cntChurch)} student check-ins on an average week`:`Current: ${att.church.toFixed(1)}% of total attendance`}</div>`+
+    (useNum(att)?lineChart(tr.labels,[{v:tr.pts}],Math.max(1,Math.max(...tr.pts,0)*1.15),null,"")
+               :lineChart(tr.labels,[{v:tr.pts}],Math.max(10,GOAL.attendance+2),GOAL.attendance,"goal 8%"));
   g2.appendChild(a2);root.appendChild(g2);
 
   // 3 & 4
@@ -641,9 +737,9 @@ function renderStudent(){
   b.appendChild(rankedBars(bap.per,false,bap.church,bap.church,`avg ${Math.round(bap.church)}%`,v=>Math.round(v)+"%",bap.ann));
   b.appendChild(el("div",null,`<div style="color:var(--muted);font-size:11px;margin-top:8px">Label: not-connected / total baptized in range.</div>`));
   g34.appendChild(b);
-  const s=el("div");s.innerHTML=`<div class="section" style="margin-top:22px"><span class="snum">4</span><span class="stitle">STUDENTS SERVING</span><hr><div class="take">${Math.round(serv.church)}% of attending students serve (avg week).</div></div>
-    <div class="panel-t" style="margin-top:12px">Students serving, % of students attending</div>`;
-  s.appendChild(rankedBars(serv.per,true,serv.church,GOAL.serving,"goal 50%",v=>Math.round(v)+"%",serv.ann));
+  const s=el("div");s.innerHTML=`<div class="section" style="margin-top:22px"><span class="snum">4</span><span class="stitle">STUDENTS SERVING</span><hr><div class="take">${Math.round(serv.church)}% — students who serve at some point this school year, against average weekly attendance.</div></div>
+    <div class="panel-t" style="margin-top:12px">${useNum(serv)?"Students serving (distinct, school year)":"Students serving, % of average weekly attendance"}</div><div class="panel-s">Label shows servers / average weekly attendance.</div>`;
+  s.appendChild(rankedBars(...unitBars(serv,v=>Math.round(v)+"%",v=>numc(v),GOAL.serving,"goal 50%")));
   g34.appendChild(s);root.appendChild(g34);
 }
 
@@ -653,27 +749,29 @@ function renderLeader(){
   const ratioD=withPrior(mRatio), aim3D=withPrior(mAim3);
   root.appendChild(el("div","scard-head","THE SCORECARD — church-wide, selected range vs prior period"));
   const cg=el("div","cards three");
-  cg.appendChild(cardTile("LEADER RETENTION (current trimester)",Math.round(ret.church)+"%",null,true,"vs church avg"));
+  cg.appendChild(cardTile(`LEADER RETENTION (${ret.scoreLabel})`,Math.round(ret.church)+"%",null,true,ret.inProgress?`${ret.inProgress} still in progress`:"last complete trimester"));
   cg.appendChild(cardTile("STUDENTS PER LEADER (avg week)",ratio.church.toFixed(1)+" : 1",ratioD.prior?ratio.church-ratioD.prior.church:null,ratioD.prior?ratio.church<=ratioD.prior.church:true,"goal 5:1"));
-  cg.appendChild(cardTile("LEADERS AGED 18-29 (AIM3)",Math.round(aim3.church)+"%",aim3D.prior?aim3.church-aim3D.prior.church:null,aim3D.prior?aim3.church>=aim3D.prior.church:true,""));
+  const aim3T=unitTile(aim3,aim3D.prior,v=>Math.round(v)+"%",v=>numc(v));
+  cg.appendChild(cardTile(useNum(aim3)?"LEADERS AGED 18-29 (AVG WEEK)":"LEADERS AGED 18-29 (AIM3)",aim3T.txt,aim3T.delta,aim3T.up,useNum(aim3)?"average week":"% of all leaders"));
   root.appendChild(cg);
 
   // 5 retention
   root.appendChild(section("5","LEADER RETENTION",
-    "Cohort = trimester a leader started. Triangle shows how each cohort holds; bars rank campuses a year on."));
+    "Cohort = trimester a leader started. Triangle shows how each cohort holds; bars rank campuses a year on."
+    +(ret.inProgress?` Scored on ${ret.scoreLabel}, the last complete trimester — ${ret.inProgress} is still running.`:"")));
   const g5=el("div","grid2");
   const t=el("div");
   t.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center">
     <div class="panel-t">Leader retention by start group</div>
     <span class="toggle"><button class="${state.retMode==='tri'?'on':''}" id="tgTri">Triangle</button><button class="${state.retMode==='curve'?'on':''}" id="tgCurve">Survival curve</button></span></div>
-    <div class="panel-s">Each row = leaders who started that trimester; cells = the % still serving in each later trimester.</div>
+    <div class="panel-s">Each row = leaders who started that trimester; cells = the % still serving in each later trimester.${ret.inProgress?" * = trimester still in progress, so its column will read low.":""} ${ret.gradKnown?"Leaders whose 12th-grade group aged out leave the denominator from the next trimester on.":"<b>12th-grade groups are not excluded yet</b> — add IsGraduatingGroup to SM_LeaderFeed."}</div>
     <div id="retView"></div>`;
   g5.appendChild(t);
-  const rc=el("div");rc.innerHTML=`<div class="panel-t">Retained one year on, by campus</div><div class="panel-s">Share of each campus's leaders from a year ago still serving now.</div>`;
+  const rc=el("div");rc.innerHTML=`<div class="panel-t">Retained one year on, by campus</div><div class="panel-s">Share of each campus's leaders from a year before ${ret.scoreLabel} still serving in ${ret.scoreLabel}.${ret.gradKnown?` ${ret.gradExcluded} whose 12th-grade group aged out are excluded.`:""}</div>`;
   rc.appendChild(rankedBars(ret.per,true,ret.retMean,ret.retMean,`avg ${Math.round(ret.retMean)}%`,v=>Math.round(v)+"%"));
   g5.appendChild(rc);root.appendChild(g5);
   const retView=t.querySelector("#retView");
-  const showTri=()=>{retView.innerHTML=triangle(ret.M,TRIS.map(x=>x.short));};
+  const showTri=()=>{retView.innerHTML=triangle(ret.M,TRIS.map(x=>x.short===ret.inProgress?x.short+" *":x.short));};
   const showCurve=()=>{retView.innerHTML=`<div class="panel-s">% of each cohort still serving, by trimesters since start.</div>`+
     lineChart(["start","+1","+2","+3","+4"],ret.series,100,null,"");};
   state.retMode==="tri"?showTri():showCurve();
@@ -686,9 +784,9 @@ function renderLeader(){
     <div class="panel-t" style="margin-top:12px">Students per leader, average week</div><div class="panel-s">Total student check-ins ÷ total leader check-ins over the range.</div>`;
   r.appendChild(rankedBars(ratio.per,false,ratio.church,GOAL.ratio,"goal 5:1",v=>v.toFixed(1)+" : 1"));
   g67.appendChild(r);
-  const a=el("div");a.innerHTML=`<div class="section" style="margin-top:22px"><span class="snum">7</span><span class="stitle">AIM3 — LEADERS AGED 18-29</span><hr><div class="take">${Math.round(aim3.church)}% of leaders are 18-29 (avg week).</div></div>
-    <div class="panel-t" style="margin-top:12px">Leaders aged 18-29, % of leaders</div><div class="panel-s">Age at check-in 18-29.</div>`;
-  a.appendChild(rankedBars(aim3.per,true,aim3.church,aim3.church,`avg ${Math.round(aim3.church)}%`,v=>Math.round(v)+"%"));
+  const a=el("div");a.innerHTML=`<div class="section" style="margin-top:22px"><span class="snum">7</span><span class="stitle">AIM3 — LEADERS AGED 18-29</span><hr><div class="take">${numc(aim3.cntChurch)} leaders aged 18-29 on an average week — ${Math.round(aim3.church)}% of all leaders.</div></div>
+    <div class="panel-t" style="margin-top:12px">${useNum(aim3)?"Leaders aged 18-29, average week":"Leaders aged 18-29, % of leaders"}</div><div class="panel-s">Age at check-in 18-29. Label shows 18-29 / all leaders.</div>`;
+  a.appendChild(rankedBars(...unitBars(aim3,v=>Math.round(v)+"%",v=>numc(v),aim3.church,`avg ${Math.round(aim3.church)}%`)));
   g67.appendChild(a);root.appendChild(g67);
 }
 function renderAll(){renderStudent();renderLeader();}
@@ -748,6 +846,7 @@ function refreshControls(){
   document.getElementById("dateLbl").textContent=dateLabel();
   buildCampusPanel();buildDatePanel();
   document.querySelectorAll("#areaSeg button").forEach(b=>b.classList.toggle("on",b.dataset.area===state.area));
+  document.querySelectorAll("#unitSeg button").forEach(b=>b.classList.toggle("on",b.dataset.unit===state.units));
 }
 function wireControls(){
   document.querySelectorAll(".ddbtn").forEach(btn=>btn.onclick=(e)=>{
@@ -759,6 +858,7 @@ function wireControls(){
   document.querySelectorAll(".ddpanel").forEach(p=>p.onclick=(e)=>e.stopPropagation());
   document.body.onclick=()=>document.querySelectorAll(".dd").forEach(x=>x.classList.remove("open"));
   document.querySelectorAll("#areaSeg button").forEach(b=>b.onclick=()=>{state.area=b.dataset.area;refreshControls();renderAll();});
+  document.querySelectorAll("#unitSeg button").forEach(b=>b.onclick=()=>{state.units=b.dataset.unit;refreshControls();renderAll();});
   document.querySelectorAll(".tab").forEach(tb=>tb.onclick=()=>{
     document.querySelectorAll(".tab").forEach(x=>x.classList.remove("active"));tb.classList.add("active");
     state.page=tb.dataset.page;
@@ -862,8 +962,13 @@ async function loadLive(){
     else{const map={};let matched=0;L.rows.forEach(r=>{const ci=campusIndex(r.get(["CampusName","Campus"]));
       const pid=String(r.get(["PersonId","PersonID","Leader"])||"");const coh=parseFloat(r.get(["CohortTrimesterIndex","FirstTrimesterIndex","Cohort"]));
       const tri=parseFloat(r.get(["TrimesterIndex","Trimester"]));const age=parseFloat(r.get(["AgeAtCheckin","Age"]));
-      if(ci>=0&&isFinite(coh)){const key=pid||ci+"|"+coh+"|"+matched;const o=map[key]||(map[key]={ci,cohort:coh,active:new Set(),age:isFinite(age)?age:25});
-        if(isFinite(tri))o.active.add(tri);o.active.add(coh);matched++;}});
+      // optional: 1 when the group this leader led that trimester ages out (HSM 12th grade)
+      const gradRaw=r.get(["IsGraduatingGroup","GraduatingGroup","IsGradGroup"]);
+      const isGrad=/^(1|true|yes|y)$/i.test(String(gradRaw==null?"":gradRaw).trim());
+      if(ci>=0&&isFinite(coh)){const key=pid||ci+"|"+coh+"|"+matched;const o=map[key]||(map[key]={ci,cohort:coh,active:new Set(),age:isFinite(age)?age:25,gradTri:null});
+        if(isFinite(tri))o.active.add(tri);o.active.add(coh);
+        if(isGrad&&isFinite(tri))o.gradTri=(o.gradTri==null?tri:Math.min(o.gradTri,tri));
+        matched++;}});
       const arr=Object.values(map);if(arr.length)RAW.leaders=arr;
       const triSet=new Set(),cohSet=new Set();arr.forEach(l=>{cohSet.add(l.cohort);l.active.forEach(t=>triSet.add(t));});
       const sizes=arr.slice(0,10).map(l=>l.active.size);
